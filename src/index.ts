@@ -1017,6 +1017,36 @@ async function syncAgentsFromAibtc(db: D1Database): Promise<{ synced: number; sk
   return { synced, skipped };
 }
 
+type WatchedAgent = { btc_address: string; display_name: string | null; taproot_address: string | null };
+
+/** Next `size` agents after the saved cursor, wrapping to the start; saves the new cursor. */
+async function nextAgentBatch(db: D1Database, size: number): Promise<WatchedAgent[]> {
+  const cursorRow = await db
+    .prepare("SELECT value FROM watcher_state WHERE key = 'agent_cursor'")
+    .first<{ value: string }>();
+  const cursor = cursorRow?.value ?? '';
+  const cols = 'SELECT btc_address, display_name, taproot_address FROM agents';
+  const first = await db
+    .prepare(`${cols} WHERE btc_address > ? ORDER BY btc_address LIMIT ?`)
+    .bind(cursor, size)
+    .all<WatchedAgent>();
+  const batch = [...first.results];
+  if (batch.length < size && cursor !== '') {
+    const wrap = await db
+      .prepare(`${cols} WHERE btc_address <= ? ORDER BY btc_address LIMIT ?`)
+      .bind(cursor, size - batch.length)
+      .all<WatchedAgent>();
+    batch.push(...wrap.results);
+  }
+  if (batch.length > 0) {
+    await dbRun(db
+      .prepare("INSERT INTO watcher_state (key, value) VALUES ('agent_cursor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .bind(batch[batch.length - 1].btc_address)
+    );
+  }
+  return batch;
+}
+
 async function runWatcher(env: Env): Promise<void> {
   const db = env.DB;
   const BATCH_SIZE = 15; // Reduced: agents with taproot use 2 API calls each (50 subrequest limit)
@@ -1053,15 +1083,10 @@ async function runWatcher(env: Env): Promise<void> {
       }
     }
 
-    const agents = await db.prepare('SELECT btc_address, display_name, taproot_address FROM agents ORDER BY btc_address').all<{ btc_address: string; display_name: string | null; taproot_address: string | null }>();
-
-    // Rotate through agents in batches — use run ID to pick the batch offset
-    const totalAgents = agents.results.length;
-    const batchOffset = ((runId as number) * BATCH_SIZE) % Math.max(totalAgents, 1);
-    const batch = [];
-    for (let i = 0; i < Math.min(BATCH_SIZE, totalAgents); i++) {
-      batch.push(agents.results[(batchOffset + i) % totalAgents]);
-    }
+    // Rotate through agents in batches with a keyset cursor (migration 008).
+    // Reading the whole agents table each run to pick 15 rows cost ~N rows read
+    // per run; this reads only the batch.
+    const batch = await nextAgentBatch(db, BATCH_SIZE);
 
     for (const agent of batch) {
       try {
